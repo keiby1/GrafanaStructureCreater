@@ -3,6 +3,7 @@ package com.example.grafana;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -16,15 +17,16 @@ import java.util.Set;
  *       повторяться в родительском массиве сразу после row (до следующего row).</li>
  *   <li>{@code collapsed: false} — дочерние в родительском массиве после row до следующего row.</li>
  *   <li>Свёрнутый row: объединяем вложенное и хвост в родителе; дубликаты по {@code id} в хвосте не
- *       печатаем повторно.</li>
+ *       печатаем повторно (в пределах одной «копии» row при {@code repeat}).</li>
  *   <li>Исключённый по {@code !} row: дочерние не выводятся (ни из {@code row.panels}, ни из хвоста
  *       в родителе до следующего row).</li>
  *   <li>Допущение: все панели относятся к какому-то row. Не-row до первого row в массиве пропускаются;
  *       не-row после уже выведенного row (без нового заголовка) дописываются к этому же row в виде
- *       строк {@code -панель} — так учитывается «разъехавшийся» JSON Grafana.</li>
- *   <li>{@code repeat}: если у панели задано поле {@code repeat} (имя template-переменной), строк
- *       столько, сколько значений этой переменной в URL ({@code var-&lt;name&gt;=...}); в заголовке
- *       подставляются {@code $name} и {@code ${name}}.</li>
+ *       строк {@code -панель}.</li>
+ *   <li>{@code repeat} у панели — несколько строк по значениям {@code var-*} в URL; подстановка
+ *       {@code $name} / {@code ${name}}.</li>
+ *   <li>{@code repeat} у row — столько копий блока «row + содержимое», сколько значений переменной в URL;
+ *       подстановка применяется к заголовку row и ко всем заголовкам панелей внутри (и к вложенным row).</li>
  * </ul>
  */
 public final class DashboardStructureFormatter {
@@ -45,9 +47,41 @@ public final class DashboardStructureFormatter {
                 templateVarsFromUrl != null ? templateVarsFromUrl : Map.of();
         StringBuilder out = new StringBuilder();
         Counters c = new Counters();
-        walkLevel((ArrayNode) panels, out, c, null, urlVars);
+        walkLevel((ArrayNode) panels, out, c, null, urlVars, TitleSubstitutions.empty());
         String s = out.toString().trim();
         return s.isEmpty() ? "(нет панелей после фильтрации)" : s;
+    }
+
+    /** Накопленные подстановки с внешних row-repeat; порядок применения — от корня к листу. */
+    private static final class TitleSubstitutions {
+        private static final TitleSubstitutions EMPTY = new TitleSubstitutions(List.of(), List.of());
+        private final List<String> varNames;
+        private final List<String> values;
+
+        private TitleSubstitutions(List<String> varNames, List<String> values) {
+            this.varNames = varNames;
+            this.values = values;
+        }
+
+        static TitleSubstitutions empty() {
+            return EMPTY;
+        }
+
+        TitleSubstitutions push(String varName, String value) {
+            List<String> nv = new ArrayList<>(varNames);
+            nv.add(varName);
+            List<String> vl = new ArrayList<>(values);
+            vl.add(value);
+            return new TitleSubstitutions(List.copyOf(nv), List.copyOf(vl));
+        }
+
+        String apply(String title) {
+            String t = title;
+            for (int i = 0; i < varNames.size(); i++) {
+                t = substituteVariableInTitle(t, varNames.get(i), values.get(i));
+            }
+            return t;
+        }
     }
 
     private static final class Counters {
@@ -60,15 +94,16 @@ public final class DashboardStructureFormatter {
             StringBuilder out,
             Counters c,
             Set<Integer> emitIdCollector,
-            Map<String, List<String>> urlVars) {
+            Map<String, List<String>> urlVars,
+            TitleSubstitutions subs) {
         int i = 0;
         while (i < list.size()) {
             JsonNode p = list.get(i);
             if (isRow(p)) {
-                handleRow(list, out, c, i, emitIdCollector, urlVars);
+                handleRow(list, out, c, i, emitIdCollector, urlVars, subs);
                 i = indexAfterRow(list, i);
             } else if (c.rowSeq > 0) {
-                i = emitRunOfNonRows(list, out, c, i, emitIdCollector, urlVars);
+                i = emitRunOfNonRows(list, out, c, i, emitIdCollector, urlVars, subs);
             } else {
                 i = skipRunOfNonRows(list, i);
             }
@@ -89,42 +124,102 @@ public final class DashboardStructureFormatter {
             Counters c,
             int rowIndex,
             Set<Integer> emitIdCollector,
-            Map<String, List<String>> urlVars) {
+            Map<String, List<String>> urlVars,
+            TitleSubstitutions subs) {
         JsonNode row = list.get(rowIndex);
-        String title = panelTitle(row);
-        if (isExcludedByTitle(title)) {
+        String rawTitle = panelTitle(row);
+        if (isExcludedByTitle(rawTitle)) {
             return;
         }
+        String rowRepeatVar = repeatVariableName(row);
+        List<String> rowRepeatVals =
+                rowRepeatVar != null ? urlValuesForRepeatVar(urlVars, rowRepeatVar) : List.of();
+        boolean collapsed = row.path("collapsed").asBoolean(false);
+
+        if (rowRepeatVar != null && rowRepeatVals.isEmpty()) {
+            c.rowSeq++;
+            c.panelSeqInRow = 0;
+            String shown = subs.apply(rawTitle);
+            if (shown.isEmpty()) {
+                shown = "(row без названия)";
+            }
+            appendRowHeader(
+                    out,
+                    c.rowSeq,
+                    shown + " | row-repeat=" + rowRepeatVar + " (в URL нет var-" + rowRepeatVar + ")");
+            Set<Integer> iterEmitted = new HashSet<>();
+            emitRowChildPanels(list, rowIndex, collapsed, out, c, iterEmitted, urlVars, subs);
+            mergeEmitted(emitIdCollector, iterEmitted);
+            return;
+        }
+
+        if (rowRepeatVar != null) {
+            for (String val : rowRepeatVals) {
+                c.rowSeq++;
+                c.panelSeqInRow = 0;
+                TitleSubstitutions rowSubs = subs.push(rowRepeatVar, val);
+                String shownTitle = rowSubs.apply(rawTitle);
+                if (shownTitle.isEmpty()) {
+                    shownTitle = "(row без названия)";
+                }
+                appendRowHeader(out, c.rowSeq, shownTitle);
+                Set<Integer> iterEmitted = new HashSet<>();
+                emitRowChildPanels(list, rowIndex, collapsed, out, c, iterEmitted, urlVars, rowSubs);
+                mergeEmitted(emitIdCollector, iterEmitted);
+            }
+            return;
+        }
+
         c.rowSeq++;
         c.panelSeqInRow = 0;
-        appendRowHeader(out, c.rowSeq, title.isEmpty() ? "(row без названия)" : title);
+        String shownTitle = subs.apply(rawTitle);
+        appendRowHeader(out, c.rowSeq, shownTitle.isEmpty() ? "(row без названия)" : shownTitle);
+        Set<Integer> emittedIds = new HashSet<>();
+        emitRowChildPanels(list, rowIndex, collapsed, out, c, emittedIds, urlVars, subs);
+        mergeEmitted(emitIdCollector, emittedIds);
+    }
 
-        boolean collapsed = row.path("collapsed").asBoolean(false);
+    private static void mergeEmitted(Set<Integer> emitIdCollector, Set<Integer> iterEmitted) {
+        if (emitIdCollector != null) {
+            emitIdCollector.addAll(iterEmitted);
+        }
+    }
+
+    /**
+     * Содержимое одного физического row: вложенное {@code row.panels} и хвост в родителе до следующего row.
+     * Дедупликация id — только в пределах {@code iterEmitted} (одна копия при row-repeat).
+     */
+    private static void emitRowChildPanels(
+            ArrayNode list,
+            int rowIndex,
+            boolean collapsed,
+            StringBuilder out,
+            Counters c,
+            Set<Integer> iterEmitted,
+            Map<String, List<String>> urlVars,
+            TitleSubstitutions subs) {
+        JsonNode row = list.get(rowIndex);
         if (collapsed) {
-            Set<Integer> emittedIds = new HashSet<>();
             JsonNode nested = row.get("panels");
             if (nested != null && nested.isArray() && !nested.isEmpty()) {
-                walkLevel((ArrayNode) nested, out, c, emittedIds, urlVars);
+                walkLevel((ArrayNode) nested, out, c, iterEmitted, urlVars, subs);
             }
             c.panelSeqInRow = 0;
             int i = rowIndex + 1;
             while (i < list.size() && !isRow(list.get(i))) {
                 JsonNode child = list.get(i);
                 Integer pid = numericPanelId(child);
-                if (pid != null && emittedIds.contains(pid)) {
+                if (pid != null && iterEmitted.contains(pid)) {
                     i++;
                     continue;
                 }
-                emitPanelLine(out, c, child, emittedIds, urlVars);
+                emitPanelLine(out, c, child, iterEmitted, urlVars, subs);
                 i++;
-            }
-            if (emitIdCollector != null) {
-                emitIdCollector.addAll(emittedIds);
             }
         } else {
             int i = rowIndex + 1;
             while (i < list.size() && !isRow(list.get(i))) {
-                emitPanelLine(out, c, list.get(i), emitIdCollector, urlVars);
+                emitPanelLine(out, c, list.get(i), iterEmitted, urlVars, subs);
                 i++;
             }
         }
@@ -136,10 +231,11 @@ public final class DashboardStructureFormatter {
             Counters c,
             int start,
             Set<Integer> emitIdCollector,
-            Map<String, List<String>> urlVars) {
+            Map<String, List<String>> urlVars,
+            TitleSubstitutions subs) {
         int i = start;
         while (i < list.size() && !isRow(list.get(i))) {
-            emitPanelLine(out, c, list.get(i), emitIdCollector, urlVars);
+            emitPanelLine(out, c, list.get(i), emitIdCollector, urlVars, subs);
             i++;
         }
         return i;
@@ -173,11 +269,11 @@ public final class DashboardStructureFormatter {
     }
 
     /** Имя переменной из {@code repeat}, без {@code $}; пусто — репита нет */
-    private static String repeatVariableName(JsonNode panel) {
-        if (!panel.has("repeat") || panel.get("repeat").isNull()) {
+    private static String repeatVariableName(JsonNode panelOrRow) {
+        if (!panelOrRow.has("repeat") || panelOrRow.get("repeat").isNull()) {
             return null;
         }
-        String s = panel.get("repeat").asText("").trim();
+        String s = panelOrRow.get("repeat").asText("").trim();
         return s.isEmpty() ? null : s;
     }
 
@@ -211,21 +307,23 @@ public final class DashboardStructureFormatter {
             Counters c,
             JsonNode panel,
             Set<Integer> registerIds,
-            Map<String, List<String>> urlVars) {
+            Map<String, List<String>> urlVars,
+            TitleSubstitutions subs) {
         if (isRow(panel)) {
             return;
         }
-        String title = panelTitle(panel);
-        if (isExcludedByTitle(title)) {
+        String rawTitle = panelTitle(panel);
+        if (isExcludedByTitle(rawTitle)) {
             return;
         }
+        String baseTitle = subs.apply(rawTitle);
         String id = panel.path("id").isMissingNode() ? "?" : panel.get("id").asText();
         String repeatVar = repeatVariableName(panel);
         if (repeatVar != null) {
             List<String> values = urlValuesForRepeatVar(urlVars, repeatVar);
             if (values.isEmpty()) {
                 c.panelSeqInRow++;
-                String shown = substituteVariableInTitle(title, repeatVar, "");
+                String shown = substituteVariableInTitle(baseTitle, repeatVar, "");
                 if (shown.isEmpty()) {
                     shown = "(без названия)";
                 }
@@ -246,7 +344,7 @@ public final class DashboardStructureFormatter {
             }
             for (String val : values) {
                 c.panelSeqInRow++;
-                String shown = substituteVariableInTitle(title, repeatVar, val);
+                String shown = substituteVariableInTitle(baseTitle, repeatVar, val);
                 if (shown.isEmpty()) {
                     shown = "(без названия)";
                 }
@@ -271,7 +369,7 @@ public final class DashboardStructureFormatter {
                 .append("-панель ")
                 .append(c.panelSeqInRow)
                 .append(": ")
-                .append(title.isEmpty() ? "(без названия)" : title)
+                .append(baseTitle.isEmpty() ? "(без названия)" : baseTitle)
                 .append(" | id=")
                 .append(id);
         registerPanelId(registerIds, panel);
