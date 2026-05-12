@@ -5,8 +5,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 /**
  * Загружает JSON дашборда через HTTP API и печатает структуру row / панели.
  * <p>
- * Переменные из URL на состав {@code panels[]} в API не влияют — они нужны только для просмотра
- * в UI; uid и {@code orgId} извлекаются из ссылки.
+ * Параметры {@code var-*} из URL используются для развёртывания панелей с {@code repeat} по числу
+ * значений переменной; uid и {@code orgId} тоже из ссылки.
  * </p>
  * <pre>
  *   java -jar ... &lt;dashboardUrl&gt; [apiToken]
@@ -50,7 +50,7 @@ public final class GrafanaDashboardCli {
         System.out.println("Дашборд: " + title);
         System.out.println("UID: " + parsed.dashboardUid());
         System.out.println();
-        System.out.println(DashboardStructureFormatter.format(dashboard));
+        System.out.println(DashboardStructureFormatter.format(dashboard, parsed.templateVarsFromUrl()));
     }
 
     private GrafanaDashboardCli() {

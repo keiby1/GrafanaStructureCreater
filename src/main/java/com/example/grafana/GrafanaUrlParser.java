@@ -3,13 +3,17 @@ package com.example.grafana;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
 /**
  * Разбор URL дашборда Grafana: учитывается подпуть (например {@code /grafana/d/{uid}/...}).
+ * Параметры {@code var-<имя>} собираются в список значений (multi-value, несколько одноимённых query).
  */
 public final class GrafanaUrlParser {
 
@@ -19,7 +23,9 @@ public final class GrafanaUrlParser {
     public record ParsedGrafanaUrl(
             String apiBase,
             String dashboardUid,
-            Optional<String> orgId
+            Optional<String> orgId,
+            /** Ключ — {@code name} переменной в нижнем регистре; порядок значений как в URL */
+            Map<String, List<String>> templateVarsFromUrl
     ) {
     }
 
@@ -44,13 +50,45 @@ public final class GrafanaUrlParser {
         String authority = uri.getRawAuthority();
         String apiBase = scheme + "://" + authority + prefix;
         String uid = extractUidAfterD(path.substring(dMarker));
-        Map<String, String> query = parseQuery(uri.getRawQuery());
-        Optional<String> orgId = Optional.ofNullable(query.get("orgid"));
-        return new ParsedGrafanaUrl(apiBase, uid, orgId);
+        QueryParseResult q = parseQuery(uri.getRawQuery());
+        Optional<String> orgId = Optional.ofNullable(q.scalar().get("orgid"));
+        return new ParsedGrafanaUrl(apiBase, uid, orgId, freezeTemplateVars(q.templateVars()));
+    }
+
+    private record QueryParseResult(
+            Map<String, String> scalar,
+            Map<String, List<String>> templateVars
+    ) {
+    }
+
+    private static QueryParseResult parseQuery(String rawQuery) {
+        Map<String, String> scalar = new LinkedHashMap<>();
+        Map<String, List<String>> templateVars = new LinkedHashMap<>();
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return new QueryParseResult(scalar, templateVars);
+        }
+        for (String pair : rawQuery.split("&")) {
+            if (pair.isBlank()) {
+                continue;
+            }
+            int eq = pair.indexOf('=');
+            String rawKey = eq < 0 ? pair : pair.substring(0, eq);
+            String rawVal = eq < 0 ? "" : pair.substring(eq + 1);
+            String key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
+            String value = URLDecoder.decode(rawVal, StandardCharsets.UTF_8);
+            String keyLower = key.toLowerCase(Locale.ROOT);
+            if (keyLower.startsWith("var-") && key.length() > 4) {
+                String varName = key.substring(4);
+                String lookup = varName.toLowerCase(Locale.ROOT);
+                templateVars.computeIfAbsent(lookup, k -> new ArrayList<>()).add(value);
+            } else {
+                scalar.put(keyLower, value);
+            }
+        }
+        return new QueryParseResult(scalar, templateVars);
     }
 
     private static String extractUidAfterD(String pathFromD) {
-        // pathFromD starts with /d/ or /D/
         String normalized = pathFromD.startsWith("/") ? pathFromD.substring(1) : pathFromD;
         String[] segments = normalized.split("/");
         if (segments.length >= 2 && "d".equalsIgnoreCase(segments[0])) {
@@ -63,22 +101,11 @@ public final class GrafanaUrlParser {
         return s.toLowerCase(Locale.ROOT).indexOf(sub.toLowerCase(Locale.ROOT));
     }
 
-    private static Map<String, String> parseQuery(String rawQuery) {
-        Map<String, String> map = new LinkedHashMap<>();
-        if (rawQuery == null || rawQuery.isBlank()) {
-            return map;
+    private static Map<String, List<String>> freezeTemplateVars(Map<String, List<String>> raw) {
+        Map<String, List<String>> m = new LinkedHashMap<>();
+        for (var e : raw.entrySet()) {
+            m.put(e.getKey(), List.copyOf(e.getValue()));
         }
-        for (String pair : rawQuery.split("&")) {
-            if (pair.isBlank()) {
-                continue;
-            }
-            int eq = pair.indexOf('=');
-            String rawKey = eq < 0 ? pair : pair.substring(0, eq);
-            String rawVal = eq < 0 ? "" : pair.substring(eq + 1);
-            String key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
-            String value = URLDecoder.decode(rawVal, StandardCharsets.UTF_8);
-            map.put(key.toLowerCase(Locale.ROOT), value);
-        }
-        return map;
+        return Collections.unmodifiableMap(m);
     }
 }
